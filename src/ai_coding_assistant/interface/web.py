@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import os
+from pathlib import Path
+
 import streamlit as st
 from google.genai import errors as genai_errors
 
@@ -38,6 +40,20 @@ def _init_session_state() -> None:
         st.session_state.debug_output = ""
     if "refactor_result" not in st.session_state:
         st.session_state.refactor_result = None
+    if "auto_index_attempted" not in st.session_state:
+        st.session_state.auto_index_attempted = False
+
+
+def _resolve_workspace_root(settings: Settings) -> Path:
+    """Resolve workspace root, falling back to the repo root if running from another CWD."""
+    ws = Path(settings.workspace_root).expanduser().resolve()
+    if (ws / "src").exists() or (ws / "pyproject.toml").exists():
+        return ws
+    # web.py lives at <repo>/src/ai_coding_assistant/interface/web.py -> parents[3] is <repo>
+    repo_root = Path(__file__).resolve().parents[3]
+    if (repo_root / "src").exists() or (repo_root / "pyproject.toml").exists():
+        return repo_root
+    return ws
 
 
 def _get_assistant() -> CodingAssistant:
@@ -45,6 +61,7 @@ def _get_assistant() -> CodingAssistant:
     if "assistant" not in st.session_state:
         _sync_streamlit_secrets()
         settings = Settings()
+        settings.workspace_root = _resolve_workspace_root(settings)
         configure_logging(settings.log_level)
         api_key = settings.require_api_key()
 
@@ -54,10 +71,20 @@ def _get_assistant() -> CodingAssistant:
             embedding_model=settings.embedding_model,
             max_retries=settings.max_retries,
         )
-        st.session_state.assistant = CodingAssistant(
+        assistant = CodingAssistant(
             settings=settings,
             llm_client=llm_client,
         )
+
+        if assistant.vector_store.count() == 0 and not st.session_state.auto_index_attempted:
+            st.session_state.auto_index_attempted = True
+            try:
+                assistant.index_repository(clear_existing=True)
+            except Exception:
+                # Surface errors cleanly when the user interacts or clicks Index Repository.
+                pass
+
+        st.session_state.assistant = assistant
 
     return st.session_state.assistant
 
@@ -67,7 +94,11 @@ def _run_index(assistant: CodingAssistant, clear_existing: bool = True) -> None:
     with st.spinner("Scanning and embedding repository..."):
         indexed = assistant.index_repository(clear_existing=clear_existing)
     if indexed == 0:
-        st.warning("No supported source files found to index.")
+        files_found = len(list(assistant.parser.iter_source_files()))
+        st.warning(
+            f"Indexed 0 chunks (workspace: `{assistant.settings.workspace_root}`, "
+            f"source files matched: {files_found})."
+        )
     else:
         st.success(f"Indexed {indexed} code chunks.")
         st.rerun()
@@ -103,6 +134,7 @@ def _render_sidebar() -> tuple[CodingAssistant, st.delta_generator.DeltaGenerato
         st.subheader("Repository Index")
         chunk_count = assistant.vector_store.count()
         st.metric("Indexed Chunks", chunk_count)
+        st.caption(f"Workspace: `{assistant.settings.workspace_root}`")
 
         clear_existing = st.checkbox("Clear existing index", value=True)
         if st.button("Index Repository", type="primary", use_container_width=True):
@@ -141,9 +173,8 @@ def _update_usage_placeholder(
 def _render_chat_tab(assistant: CodingAssistant) -> None:
     """Render the repository Q&A chat interface with persistent history."""
     if assistant.vector_store.count() == 0:
-        st.warning(
-            "No indexed code chunks found in the current session. "
-            "Index the repository first so Q&A has codebase context."
+        st.info(
+            "Repository index currently has 0 chunks. Click below to scan and index the workspace."
         )
         if st.button("Index Repository Now", key="chat_tab_index_btn", type="primary"):
             try:
@@ -161,7 +192,7 @@ def _render_chat_tab(assistant: CodingAssistant) -> None:
     if prompt := st.chat_input("Ask a question about your indexed codebase..."):
         if assistant.vector_store.count() == 0:
             try:
-                with st.spinner("Auto-indexing repository before answering..."):
+                with st.spinner("Indexing repository before answering..."):
                     assistant.index_repository(clear_existing=True)
             except Exception as exc:
                 st.error(_format_api_error(exc))
