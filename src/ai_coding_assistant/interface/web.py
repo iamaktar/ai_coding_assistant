@@ -62,6 +62,17 @@ def _get_assistant() -> CodingAssistant:
     return st.session_state.assistant
 
 
+def _run_index(assistant: CodingAssistant, clear_existing: bool = True) -> None:
+    """Index the repository and refresh the UI state."""
+    with st.spinner("Scanning and embedding repository..."):
+        indexed = assistant.index_repository(clear_existing=clear_existing)
+    if indexed == 0:
+        st.warning("No supported source files found to index.")
+    else:
+        st.success(f"Indexed {indexed} code chunks.")
+        st.rerun()
+
+
 def _format_api_error(exc: Exception) -> str:
     """Return a clear, user-friendly message for Gemini API errors."""
     if isinstance(exc, genai_errors.ServerError):
@@ -70,7 +81,10 @@ def _format_api_error(exc: Exception) -> str:
             "Please wait a few seconds and try again."
         )
     if isinstance(exc, genai_errors.ClientError):
-        return f"Gemini API request error ({getattr(exc, 'code', '4xx')}): Check your API key, quota, or model name."
+        return (
+            f"Gemini API request error ({getattr(exc, 'code', '4xx')}): "
+            "Check your API key, quota, or model name."
+        )
     return f"Unexpected error: {exc}"
 
 
@@ -93,13 +107,7 @@ def _render_sidebar() -> tuple[CodingAssistant, st.delta_generator.DeltaGenerato
         clear_existing = st.checkbox("Clear existing index", value=True)
         if st.button("Index Repository", type="primary", use_container_width=True):
             try:
-                with st.spinner("Scanning and embedding repository..."):
-                    indexed = assistant.index_repository(clear_existing=clear_existing)
-                if indexed == 0:
-                    st.warning("No supported source files found.")
-                else:
-                    st.success(f"Indexed {indexed} code chunks.")
-                    st.rerun()
+                _run_index(assistant, clear_existing=clear_existing)
             except Exception as exc:
                 st.error(_format_api_error(exc))
 
@@ -132,6 +140,17 @@ def _update_usage_placeholder(
 
 def _render_chat_tab(assistant: CodingAssistant) -> None:
     """Render the repository Q&A chat interface with persistent history."""
+    if assistant.vector_store.count() == 0:
+        st.warning(
+            "No indexed code chunks found in the current session. "
+            "Index the repository first so Q&A has codebase context."
+        )
+        if st.button("Index Repository Now", key="chat_tab_index_btn", type="primary"):
+            try:
+                _run_index(assistant, clear_existing=True)
+            except Exception as exc:
+                st.error(_format_api_error(exc))
+
     chat_container = st.container()
 
     with chat_container:
@@ -140,6 +159,14 @@ def _render_chat_tab(assistant: CodingAssistant) -> None:
                 st.markdown(msg["content"])
 
     if prompt := st.chat_input("Ask a question about your indexed codebase..."):
+        if assistant.vector_store.count() == 0:
+            try:
+                with st.spinner("Auto-indexing repository before answering..."):
+                    assistant.index_repository(clear_existing=True)
+            except Exception as exc:
+                st.error(_format_api_error(exc))
+                return
+
         st.session_state.messages.append({"role": "user", "content": prompt})
         with chat_container:
             with st.chat_message("user"):
