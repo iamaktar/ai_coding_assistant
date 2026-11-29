@@ -64,7 +64,7 @@ class GeminiLLMClient(BaseLLMClient):
                         exc,
                     )
                     raise
-                delay = (2 ** (attempt - 1)) + random.uniform(0.1, 0.6)
+                delay = (2 ** attempt) + random.uniform(0.2, 0.8)
                 logger.warning(
                     "%s hit transient status %s; retrying in %.2fs (%d/%d).",
                     operation_name,
@@ -78,7 +78,7 @@ class GeminiLLMClient(BaseLLMClient):
                 last_error = exc
                 if attempt == self.max_retries:
                     raise
-                delay = (2 ** (attempt - 1)) + random.uniform(0.1, 0.5)
+                delay = (2 ** attempt) + random.uniform(0.2, 0.8)
                 logger.warning(
                     "%s network error; retrying in %.2fs (%d/%d): %s",
                     operation_name,
@@ -157,29 +157,63 @@ class GeminiLLMClient(BaseLLMClient):
         system_prompt: str,
         temperature: float = 0.2,
     ) -> Iterator[str]:
-        """Stream text chunks from Gemini while capturing final token usage."""
+        """Stream text chunks from Gemini with retry handling around stream iteration."""
         config = types.GenerateContentConfig(
             system_instruction=system_prompt,
             temperature=temperature,
         )
 
-        def _open_stream() -> Iterator[types.GenerateContentResponse]:
-            return self._client.models.generate_content_stream(
-                model=self.model_name,
-                contents=prompt,
-                config=config,
-            )
+        for attempt in range(1, self.max_retries + 1):
+            yielded_any = False
+            last_metadata: object | None = None
+            try:
+                stream = self._client.models.generate_content_stream(
+                    model=self.model_name,
+                    contents=prompt,
+                    config=config,
+                )
+                for chunk in stream:
+                    if chunk.usage_metadata is not None:
+                        last_metadata = chunk.usage_metadata
+                    if chunk.text:
+                        yielded_any = True
+                        yield chunk.text
 
-        stream = self._with_retry("generate_content_stream", _open_stream)
-        last_metadata: object | None = None
-
-        for chunk in stream:
-            if chunk.usage_metadata is not None:
-                last_metadata = chunk.usage_metadata
-            if chunk.text:
-                yield chunk.text
-
-        self._record_usage(last_metadata)
+                self._record_usage(last_metadata)
+                return
+            except genai_errors.APIError as exc:
+                status_code = getattr(exc, "code", None)
+                is_retryable = status_code in self.RETRYABLE_STATUS_CODES
+                if yielded_any or not is_retryable or attempt == self.max_retries:
+                    logger.error(
+                        "generate_content_stream failed (status=%s, attempt=%d/%d): %s",
+                        status_code,
+                        attempt,
+                        self.max_retries,
+                        exc,
+                    )
+                    raise
+                delay = (2 ** attempt) + random.uniform(0.2, 0.8)
+                logger.warning(
+                    "generate_content_stream hit status %s; retrying in %.2fs (%d/%d).",
+                    status_code,
+                    delay,
+                    attempt,
+                    self.max_retries,
+                )
+                time.sleep(delay)
+            except (TimeoutError, ConnectionError) as exc:
+                if yielded_any or attempt == self.max_retries:
+                    raise
+                delay = (2 ** attempt) + random.uniform(0.2, 0.8)
+                logger.warning(
+                    "generate_content_stream network error; retrying in %.2fs (%d/%d): %s",
+                    delay,
+                    attempt,
+                    self.max_retries,
+                    exc,
+                )
+                time.sleep(delay)
 
     def embed_texts(self, texts: list[str]) -> list[list[float]]:
         """Embed text chunks in bounded batches."""

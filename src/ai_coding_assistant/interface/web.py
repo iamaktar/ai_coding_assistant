@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import streamlit as st
+from google.genai import errors as genai_errors
 
 from ai_coding_assistant.config import Settings, configure_logging
 from ai_coding_assistant.core.assistant import CodingAssistant, RefactorResult
@@ -24,7 +25,6 @@ def _sync_streamlit_secrets() -> None:
             if key in st.secrets and not os.environ.get(key):
                 os.environ[key] = str(st.secrets[key])
     except Exception:
-        # Running locally without .streamlit/secrets.toml; .env will be used instead.
         pass
 
 
@@ -62,6 +62,18 @@ def _get_assistant() -> CodingAssistant:
     return st.session_state.assistant
 
 
+def _format_api_error(exc: Exception) -> str:
+    """Return a clear, user-friendly message for Gemini API errors."""
+    if isinstance(exc, genai_errors.ServerError):
+        return (
+            "Gemini API is temporarily overloaded (503/500 Server Error). "
+            "Please wait a few seconds and try again."
+        )
+    if isinstance(exc, genai_errors.ClientError):
+        return f"Gemini API request error ({getattr(exc, 'code', '4xx')}): Check your API key, quota, or model name."
+    return f"Unexpected error: {exc}"
+
+
 def _render_sidebar() -> tuple[CodingAssistant, st.delta_generator.DeltaGenerator]:
     """Render indexing controls, chunk count, and a live token usage placeholder."""
     with st.sidebar:
@@ -80,13 +92,16 @@ def _render_sidebar() -> tuple[CodingAssistant, st.delta_generator.DeltaGenerato
 
         clear_existing = st.checkbox("Clear existing index", value=True)
         if st.button("Index Repository", type="primary", use_container_width=True):
-            with st.spinner("Scanning and embedding repository..."):
-                indexed = assistant.index_repository(clear_existing=clear_existing)
-            if indexed == 0:
-                st.warning("No supported source files found.")
-            else:
-                st.success(f"Indexed {indexed} code chunks.")
-                st.rerun()
+            try:
+                with st.spinner("Scanning and embedding repository..."):
+                    indexed = assistant.index_repository(clear_existing=clear_existing)
+                if indexed == 0:
+                    st.warning("No supported source files found.")
+                else:
+                    st.success(f"Indexed {indexed} code chunks.")
+                    st.rerun()
+            except Exception as exc:
+                st.error(_format_api_error(exc))
 
         st.divider()
         st.subheader("Session Token Usage")
@@ -131,11 +146,13 @@ def _render_chat_tab(assistant: CodingAssistant) -> None:
                 st.markdown(prompt)
 
             with st.chat_message("assistant"):
-                response_text = st.write_stream(assistant.stream_ask(prompt))
-
-        st.session_state.messages.append(
-            {"role": "assistant", "content": str(response_text)}
-        )
+                try:
+                    response_text = st.write_stream(assistant.stream_ask(prompt))
+                    st.session_state.messages.append(
+                        {"role": "assistant", "content": str(response_text)}
+                    )
+                except Exception as exc:
+                    st.error(_format_api_error(exc))
 
 
 def _render_generate_tab(assistant: CodingAssistant) -> None:
@@ -151,9 +168,13 @@ def _render_generate_tab(assistant: CodingAssistant) -> None:
         if not instruction.strip():
             st.warning("Please enter a generation instruction.")
         else:
-            result = st.write_stream(assistant.stream_generate(instruction))
-            st.session_state.generate_output = str(result)
-            return
+            try:
+                result = st.write_stream(assistant.stream_generate(instruction))
+                st.session_state.generate_output = str(result)
+                return
+            except Exception as exc:
+                st.error(_format_api_error(exc))
+                return
 
     if st.session_state.generate_output:
         st.markdown(st.session_state.generate_output)
@@ -172,9 +193,13 @@ def _render_debug_tab(assistant: CodingAssistant) -> None:
         if not error_trace.strip():
             st.warning("Please paste an error message or stack trace.")
         else:
-            result = st.write_stream(assistant.stream_debug(error_trace))
-            st.session_state.debug_output = str(result)
-            return
+            try:
+                result = st.write_stream(assistant.stream_debug(error_trace))
+                st.session_state.debug_output = str(result)
+                return
+            except Exception as exc:
+                st.error(_format_api_error(exc))
+                return
 
     if st.session_state.debug_output:
         st.markdown(st.session_state.debug_output)
@@ -214,6 +239,9 @@ def _render_refactor_tab(assistant: CodingAssistant) -> None:
                 )
         except (FileNotFoundError, SandboxSecurityError) as exc:
             st.error(f"File Error: {exc}")
+            return
+        except Exception as exc:
+            st.error(_format_api_error(exc))
             return
 
     result: RefactorResult | None = st.session_state.get("refactor_result")
