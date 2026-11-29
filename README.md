@@ -1,8 +1,28 @@
 # AI Coding Assistant
 
+[![Streamlit App](https://static.streamlit.io/badges/streamlit_badge_black_white.svg)](https://smart-ai-coding-assistant.streamlit.app/)
+
+**Live Demo:** [https://smart-ai-coding-assistant.streamlit.app/](https://smart-ai-coding-assistant.streamlit.app/)
+
 A modular, code-aware Retrieval-Augmented Generation (RAG) assistant written in Python and powered by the Google Gemini API (`google-genai`). It indexes local repositories using Python AST syntax-aware chunking and ChromaDB, answers architectural questions with exact `file:line` citations, generates convention-aligned code, diagnoses stack traces, and proposes sandboxed unified diffs requiring explicit approval.
 
 Available through both an interactive **Typer + Rich CLI** and a **Streamlit Web UI**.
+
+---
+
+## Screenshots
+
+### 1. Q&A Chat (Cited Codebase RAG)
+![Q&A Chat Tab](assets/qa_chat.png)
+
+### 2. Generate (Convention-Aligned Code Generation)
+![Generate Tab](assets/generate.png)
+
+### 3. Debug (Root-Cause Stack Trace Analysis)
+![Debug Tab](assets/debug.png)
+
+### 4. Refactor & Diff (Sandboxed Unified Diff Preview)
+![Refactor and Diff Tab](assets/refactor_diff.png)
 
 ---
 
@@ -33,9 +53,15 @@ Available through both an interactive **Typer + Rich CLI** and a **Streamlit Web
 ```text
 ai-coding-assistant/
 ├── pyproject.toml
+├── requirements.txt
 ├── .env.example
 ├── .gitignore
 ├── README.md
+├── assets/
+│   ├── qa_chat.png
+│   ├── generate.png
+│   ├── debug.png
+│   └── refactor_diff.png
 ├── src/
 │   └── ai_coding_assistant/
 │       ├── __init__.py
