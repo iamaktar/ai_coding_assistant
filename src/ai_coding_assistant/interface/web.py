@@ -28,6 +28,18 @@ def _sync_streamlit_secrets() -> None:
         pass
 
 
+def _init_session_state() -> None:
+    """Initialize persistent session state keys once per browser session."""
+    if "messages" not in st.session_state:
+        st.session_state.messages = []
+    if "generate_output" not in st.session_state:
+        st.session_state.generate_output = ""
+    if "debug_output" not in st.session_state:
+        st.session_state.debug_output = ""
+    if "refactor_result" not in st.session_state:
+        st.session_state.refactor_result = None
+
+
 def _get_assistant() -> CodingAssistant:
     """Create or return a cached CodingAssistant using default Settings."""
     if "assistant" not in st.session_state:
@@ -46,13 +58,12 @@ def _get_assistant() -> CodingAssistant:
             settings=settings,
             llm_client=llm_client,
         )
-        st.session_state.pop("refactor_result", None)
 
     return st.session_state.assistant
 
 
-def _render_sidebar() -> CodingAssistant:
-    """Render indexing controls, chunk count, and token usage metrics."""
+def _render_sidebar() -> tuple[CodingAssistant, st.delta_generator.DeltaGenerator]:
+    """Render indexing controls, chunk count, and a live token usage placeholder."""
     with st.sidebar:
         st.title("🤖 AI Coding Assistant")
 
@@ -79,41 +90,52 @@ def _render_sidebar() -> CodingAssistant:
 
         st.divider()
         st.subheader("Session Token Usage")
-        usage = assistant.llm_client.usage
+        usage_placeholder = st.empty()
+
+        st.divider()
+        if st.button("Clear Chat History", use_container_width=True):
+            st.session_state.messages = []
+            st.session_state.generate_output = ""
+            st.session_state.debug_output = ""
+            st.rerun()
+
+    return assistant, usage_placeholder
+
+
+def _update_usage_placeholder(
+    assistant: CodingAssistant,
+    usage_placeholder: st.delta_generator.DeltaGenerator,
+) -> None:
+    """Render current token usage into the sidebar placeholder without rerunning."""
+    usage = assistant.llm_client.usage
+    with usage_placeholder.container():
         col1, col2 = st.columns(2)
         col1.metric("Prompt", usage.prompt_tokens)
         col2.metric("Completion", usage.completion_tokens)
         st.caption(f"Total tokens: {usage.total_tokens}")
 
-        st.divider()
-        if st.button("Clear Chat History", use_container_width=True):
-            st.session_state.messages = []
-            st.rerun()
-
-    return assistant
-
 
 def _render_chat_tab(assistant: CodingAssistant) -> None:
-    """Render the repository Q&A chat interface with streaming responses."""
-    if "messages" not in st.session_state:
-        st.session_state.messages = []
+    """Render the repository Q&A chat interface with persistent history."""
+    chat_container = st.container()
 
-    for msg in st.session_state.messages:
-        with st.chat_message(msg["role"]):
-            st.markdown(msg["content"])
+    with chat_container:
+        for msg in st.session_state.messages:
+            with st.chat_message(msg["role"]):
+                st.markdown(msg["content"])
 
     if prompt := st.chat_input("Ask a question about your indexed codebase..."):
         st.session_state.messages.append({"role": "user", "content": prompt})
-        with st.chat_message("user"):
-            st.markdown(prompt)
+        with chat_container:
+            with st.chat_message("user"):
+                st.markdown(prompt)
 
-        with st.chat_message("assistant"):
-            response_text = st.write_stream(assistant.stream_ask(prompt))
+            with st.chat_message("assistant"):
+                response_text = st.write_stream(assistant.stream_ask(prompt))
 
         st.session_state.messages.append(
             {"role": "assistant", "content": str(response_text)}
         )
-        st.rerun()
 
 
 def _render_generate_tab(assistant: CodingAssistant) -> None:
@@ -128,8 +150,13 @@ def _render_generate_tab(assistant: CodingAssistant) -> None:
     if st.button("Generate Code", type="primary"):
         if not instruction.strip():
             st.warning("Please enter a generation instruction.")
+        else:
+            result = st.write_stream(assistant.stream_generate(instruction))
+            st.session_state.generate_output = str(result)
             return
-        st.write_stream(assistant.stream_generate(instruction))
+
+    if st.session_state.generate_output:
+        st.markdown(st.session_state.generate_output)
 
 
 def _render_debug_tab(assistant: CodingAssistant) -> None:
@@ -144,8 +171,13 @@ def _render_debug_tab(assistant: CodingAssistant) -> None:
     if st.button("Diagnose Error", type="primary"):
         if not error_trace.strip():
             st.warning("Please paste an error message or stack trace.")
+        else:
+            result = st.write_stream(assistant.stream_debug(error_trace))
+            st.session_state.debug_output = str(result)
             return
-        st.write_stream(assistant.stream_debug(error_trace))
+
+    if st.session_state.debug_output:
+        st.markdown(st.session_state.debug_output)
 
 
 def _render_refactor_tab(assistant: CodingAssistant) -> None:
@@ -206,16 +238,17 @@ def _render_refactor_tab(assistant: CodingAssistant) -> None:
             ):
                 written = assistant.apply_refactor(result, approved=True)
                 st.success(f"Updated `{written}` successfully.")
-                st.session_state.pop("refactor_result", None)
+                st.session_state.refactor_result = None
         with col_discard:
             if st.button("Discard Proposal", use_container_width=True):
-                st.session_state.pop("refactor_result", None)
+                st.session_state.refactor_result = None
                 st.rerun()
 
 
 def main() -> None:
     """Entry point for the Streamlit web application."""
-    assistant = _render_sidebar()
+    _init_session_state()
+    assistant, usage_placeholder = _render_sidebar()
 
     tab_chat, tab_gen, tab_debug, tab_refactor = st.tabs(
         ["💬 Q&A Chat", "⚡ Generate", "🐞 Debug", "🛠️ Refactor & Diff"]
@@ -229,6 +262,8 @@ def main() -> None:
         _render_debug_tab(assistant)
     with tab_refactor:
         _render_refactor_tab(assistant)
+
+    _update_usage_placeholder(assistant, usage_placeholder)
 
 
 if __name__ == "__main__":
