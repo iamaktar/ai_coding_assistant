@@ -1,12 +1,13 @@
-"""ChromaDB vector storage and semantic retrieval for indexed code chunks."""
+"""ChromaDB-backed vector store for indexed code chunks."""
 
 from __future__ import annotations
 
 import logging
+from dataclasses import dataclass
 from pathlib import Path
 
 import chromadb
-from pydantic import BaseModel
+from chromadb.errors import NotFoundError
 
 from ai_coding_assistant.indexing.parser import CodeChunk
 from ai_coding_assistant.llm.base import BaseLLMClient
@@ -14,120 +15,160 @@ from ai_coding_assistant.llm.base import BaseLLMClient
 logger = logging.getLogger(__name__)
 
 
-class SearchResult(BaseModel):
-    """A retrieved code chunk paired with its semantic relevance score."""
+@dataclass
+class RetrievedChunk:
+    """A code chunk returned from semantic similarity search."""
 
+    chunk_id: str
     file_path: str
-    symbol_name: str
-    chunk_type: str
     start_line: int
     end_line: int
+    symbol_name: str
+    chunk_type: str
     content: str
-    score: float
+    distance: float
 
 
 class CodeVectorStore:
-    """Manages local code embeddings and similarity queries in ChromaDB."""
+    """Persistent ChromaDB vector store for repository code chunks."""
+
+    DEFAULT_COLLECTION_NAME: str = "code_chunks"
 
     def __init__(
         self,
+        persist_dir: Path,
         llm_client: BaseLLMClient,
-        persist_dir: Path | None = None,
-        collection_name: str = "codebase_chunks",
+        collection_name: str = DEFAULT_COLLECTION_NAME,
     ) -> None:
-        self._llm_client = llm_client
-        self._collection_name = collection_name
+        self.persist_dir = Path(persist_dir).expanduser().resolve()
+        self.persist_dir.mkdir(parents=True, exist_ok=True)
+        self.llm_client = llm_client
+        self.collection_name = collection_name
 
-        if persist_dir is None:
-            self._chroma = chromadb.EphemeralClient()
-        else:
-            persist_dir.mkdir(parents=True, exist_ok=True)
-            self._chroma = chromadb.PersistentClient(path=str(persist_dir))
+        self._client = chromadb.PersistentClient(path=str(self.persist_dir))
+        self._collection = self._get_or_create_collection()
 
-        self._collection = self._chroma.get_or_create_collection(
-            name=self._collection_name,
+    def _get_or_create_collection(self):
+        """Fetch or create the ChromaDB collection using cosine distance."""
+        return self._client.get_or_create_collection(
+            name=self.collection_name,
             metadata={"hnsw:space": "cosine"},
         )
+
+    def refresh_collection(self) -> None:
+        """Re-acquire or recreate the collection if the cached reference goes stale."""
+        self._collection = self._get_or_create_collection()
 
     def count(self) -> int:
-        """Return the number of indexed chunks currently stored."""
-        return self._collection.count()
+        """Return the number of stored code chunks, recovering from NotFoundError."""
+        try:
+            return int(self._collection.count())
+        except NotFoundError:
+            logger.warning(
+                "ChromaDB collection '%s' not found; recreating handle.",
+                self.collection_name,
+            )
+            self.refresh_collection()
+            return int(self._collection.count())
 
     def clear(self) -> None:
-        """Drop and recreate the underlying ChromaDB collection."""
-        self._chroma.delete_collection(name=self._collection_name)
-        self._collection = self._chroma.get_or_create_collection(
-            name=self._collection_name,
-            metadata={"hnsw:space": "cosine"},
-        )
+        """Delete and recreate the collection so old chunks do not linger."""
+        try:
+            self._client.delete_collection(name=self.collection_name)
+        except NotFoundError:
+            pass
+        self.refresh_collection()
 
-    @staticmethod
-    def _format_document_for_embedding(chunk: CodeChunk) -> str:
-        """Prepend file and symbol headers to strengthen semantic retrieval."""
-        return (
-            f"File: {chunk.file_path}\n"
-            f"Symbol: {chunk.symbol_name} ({chunk.chunk_type})\n"
-            f"Lines: {chunk.start_line}-{chunk.end_line}\n\n"
-            f"{chunk.content}"
-        )
-
-    def index_chunks(self, chunks: list[CodeChunk], batch_size: int = 64) -> int:
+    def index_chunks(self, chunks: list[CodeChunk], clear_existing: bool = True) -> int:
         """Embed and upsert code chunks into ChromaDB."""
+        if clear_existing:
+            self.clear()
+        else:
+            self.refresh_collection()
+
         if not chunks:
-            logger.info("No code chunks to index.")
             return 0
 
-        indexed = 0
-        for start in range(0, len(chunks), batch_size):
-            batch = chunks[start : start + batch_size]
-            embedding_inputs = [self._format_document_for_embedding(c) for c in batch]
-            vectors = self._llm_client.embed_texts(embedding_inputs)
+        texts = [c.content for c in chunks]
+        embeddings = self.llm_client.embed_texts(texts)
 
+        ids = [c.chunk_id for c in chunks]
+        metadatas = [
+            {
+                "file_path": c.file_path,
+                "start_line": c.start_line,
+                "end_line": c.end_line,
+                "symbol_name": c.symbol_name,
+                "chunk_type": c.chunk_type,
+            }
+            for c in chunks
+        ]
+
+        try:
             self._collection.upsert(
-                ids=[c.chunk_id for c in batch],
-                embeddings=vectors,
-                documents=[c.content for c in batch],
-                metadatas=[c.to_metadata() for c in batch],
+                ids=ids,
+                embeddings=embeddings,
+                documents=texts,
+                metadatas=metadatas,
             )
-            indexed += len(batch)
+        except NotFoundError:
+            self.refresh_collection()
+            self._collection.upsert(
+                ids=ids,
+                embeddings=embeddings,
+                documents=texts,
+                metadatas=metadatas,
+            )
 
-        logger.info("Indexed %d chunks into collection '%s'.", indexed, self._collection_name)
-        return indexed
+        return len(chunks)
 
-    def search(self, query: str, top_k: int = 6) -> list[SearchResult]:
-        """Retrieve the top-k most semantically relevant code chunks for a query."""
-        total = self.count()
-        if total == 0 or not query.strip():
+    def query(self, query_text: str, top_k: int = 6) -> list[RetrievedChunk]:
+        """Retrieve the top-K code chunks most similar to query_text."""
+        if not query_text.strip() or self.count() == 0:
             return []
 
-        query_vectors = self._llm_client.embed_texts([query])
-        if not query_vectors:
+        query_embeddings = self.llm_client.embed_texts([query_text])
+        if not query_embeddings:
             return []
 
-        n_results = min(top_k, total)
-        raw = self._collection.query(
-            query_embeddings=[query_vectors[0]],
-            n_results=n_results,
-            include=["documents", "metadatas", "distances"],
-        )
+        try:
+            results = self._collection.query(
+                query_embeddings=query_embeddings,
+                n_results=top_k,
+                include=["documents", "metadatas", "distances"],
+            )
+        except NotFoundError:
+            self.refresh_collection()
+            if self.count() == 0:
+                return []
+            results = self._collection.query(
+                query_embeddings=query_embeddings,
+                n_results=top_k,
+                include=["documents", "metadatas", "distances"],
+            )
 
-        documents = (raw.get("documents") or [[]])[0]
-        metadatas = (raw.get("metadatas") or [[]])[0]
-        distances = (raw.get("distances") or [[]])[0]
+        ids_list = results.get("ids") or [[]]
+        docs_list = results.get("documents") or [[]]
+        metas_list = results.get("metadatas") or [[]]
+        dists_list = results.get("distances") or [[]]
 
-        results: list[SearchResult] = []
-        for doc, meta, dist in zip(documents, metadatas, distances, strict=False):
-            similarity = max(0.0, 1.0 - float(dist))
-            results.append(
-                SearchResult(
-                    file_path=str(meta.get("file_path", "unknown")),
-                    symbol_name=str(meta.get("symbol_name", "unknown")),
-                    chunk_type=str(meta.get("chunk_type", "block")),
-                    start_line=int(meta.get("start_line", 1)),
-                    end_line=int(meta.get("end_line", 1)),
+        retrieved: list[RetrievedChunk] = []
+        for idx, chunk_id in enumerate(ids_list[0]):
+            meta = metas_list[0][idx] if idx < len(metas_list[0]) else {}
+            doc = docs_list[0][idx] if idx < len(docs_list[0]) else ""
+            dist = float(dists_list[0][idx]) if idx < len(dists_list[0]) else 0.0
+
+            retrieved.append(
+                RetrievedChunk(
+                    chunk_id=str(chunk_id),
+                    file_path=str(meta.get("file_path", "")),
+                    start_line=int(meta.get("start_line", 0)),
+                    end_line=int(meta.get("end_line", 0)),
+                    symbol_name=str(meta.get("symbol_name", "")),
+                    chunk_type=str(meta.get("chunk_type", "")),
                     content=str(doc),
-                    score=round(similarity, 4),
+                    distance=dist,
                 )
             )
 
-        return results
+        return retrieved

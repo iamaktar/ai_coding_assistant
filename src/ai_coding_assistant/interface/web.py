@@ -49,11 +49,19 @@ def _resolve_workspace_root(settings: Settings) -> Path:
     ws = Path(settings.workspace_root).expanduser().resolve()
     if (ws / "src").exists() or (ws / "pyproject.toml").exists():
         return ws
-    # web.py lives at <repo>/src/ai_coding_assistant/interface/web.py -> parents[3] is <repo>
     repo_root = Path(__file__).resolve().parents[3]
     if (repo_root / "src").exists() or (repo_root / "pyproject.toml").exists():
         return repo_root
     return ws
+
+
+def _safe_chunk_count(assistant: CodingAssistant) -> int:
+    """Return vector store chunk count while recovering from stale collection handles."""
+    try:
+        return assistant.vector_store.count()
+    except Exception:
+        assistant.vector_store.refresh_collection()
+        return assistant.vector_store.count()
 
 
 def _get_assistant() -> CodingAssistant:
@@ -76,12 +84,11 @@ def _get_assistant() -> CodingAssistant:
             llm_client=llm_client,
         )
 
-        if assistant.vector_store.count() == 0 and not st.session_state.auto_index_attempted:
+        if _safe_chunk_count(assistant) == 0 and not st.session_state.auto_index_attempted:
             st.session_state.auto_index_attempted = True
             try:
                 assistant.index_repository(clear_existing=True)
             except Exception:
-                # Surface errors cleanly when the user interacts or clicks Index Repository.
                 pass
 
         st.session_state.assistant = assistant
@@ -132,7 +139,7 @@ def _render_sidebar() -> tuple[CodingAssistant, st.delta_generator.DeltaGenerato
 
         st.divider()
         st.subheader("Repository Index")
-        chunk_count = assistant.vector_store.count()
+        chunk_count = _safe_chunk_count(assistant)
         st.metric("Indexed Chunks", chunk_count)
         st.caption(f"Workspace: `{assistant.settings.workspace_root}`")
 
@@ -172,7 +179,7 @@ def _update_usage_placeholder(
 
 def _render_chat_tab(assistant: CodingAssistant) -> None:
     """Render the repository Q&A chat interface with persistent history."""
-    if assistant.vector_store.count() == 0:
+    if _safe_chunk_count(assistant) == 0:
         st.info(
             "Repository index currently has 0 chunks. Click below to scan and index the workspace."
         )
@@ -190,7 +197,7 @@ def _render_chat_tab(assistant: CodingAssistant) -> None:
                 st.markdown(msg["content"])
 
     if prompt := st.chat_input("Ask a question about your indexed codebase..."):
-        if assistant.vector_store.count() == 0:
+        if _safe_chunk_count(assistant) == 0:
             try:
                 with st.spinner("Indexing repository before answering..."):
                     assistant.index_repository(clear_existing=True)
