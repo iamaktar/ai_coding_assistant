@@ -139,7 +139,7 @@ class VectorStore:
 
         return len(chunks)
 
-    def query(self, query_text: str, top_k: int = 6) -> list[SearchResult]:
+    def search(self, query_text: str, top_k: int = 6) -> list[SearchResult]:
         """Retrieve the top-K code chunks most similar to query_text."""
         if not query_text.strip() or self.count() == 0:
             return []
@@ -191,6 +191,8 @@ class VectorStore:
             )
 
         return retrieved
+
+    query = search
 
 
 CodeVectorStore = VectorStore

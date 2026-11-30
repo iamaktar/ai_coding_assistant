@@ -16,6 +16,7 @@ DEFAULT_IGNORE_PATTERNS: tuple[str, ...] = (
     ".git/",
     ".venv/",
     "venv/",
+    ".streamlit/",
     "__pycache__/",
     ".pytest_cache/",
     ".mypy_cache/",
@@ -23,6 +24,7 @@ DEFAULT_IGNORE_PATTERNS: tuple[str, ...] = (
     "dist/",
     "build/",
     ".ai_assistant_db/",
+    "secrets.toml",
     "*.pyc",
     "*.pyo",
     "*.lock",
@@ -108,7 +110,7 @@ class RepositoryParser:
                 )
             except OSError as exc:
                 logger.warning("Could not read .gitignore: %s", exc)
-        return pathspec.PathSpec.from_lines("gitwildmatch", patterns)
+        return pathspec.PathSpec.from_lines("gitignore", patterns)
 
     @staticmethod
     def _is_binary(file_path: Path) -> bool:
@@ -133,10 +135,15 @@ class RepositoryParser:
             return files
 
         for path in sorted(self.workspace_root.rglob("*")):
-            if not path.is_file():
+            if path.is_symlink() or not path.is_file():
                 continue
 
-            rel_posix = path.relative_to(self.workspace_root).as_posix()
+            try:
+                resolved = path.resolve()
+                rel_posix = resolved.relative_to(self.workspace_root).as_posix()
+            except (OSError, ValueError):
+                continue
+
             if self._ignore_spec.match_file(rel_posix):
                 continue
 
@@ -168,7 +175,15 @@ class RepositoryParser:
 
     def parse_file(self, file_path: Path) -> list[CodeChunk]:
         """Parse a single file using Python AST or line-window fallback."""
-        rel_path = file_path.resolve().relative_to(self.workspace_root).as_posix()
+        if file_path.is_symlink():
+            return []
+
+        try:
+            rel_path = file_path.resolve().relative_to(self.workspace_root).as_posix()
+        except (OSError, ValueError):
+            logger.debug("Skipping file outside workspace root: %s", file_path)
+            return []
+
         try:
             source = file_path.read_text(encoding="utf-8", errors="replace")
         except OSError as exc:
