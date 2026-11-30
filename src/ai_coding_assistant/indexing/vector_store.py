@@ -16,7 +16,7 @@ logger = logging.getLogger(__name__)
 
 
 @dataclass
-class RetrievedChunk:
+class SearchResult:
     """A code chunk returned from semantic similarity search."""
 
     chunk_id: str
@@ -26,26 +26,43 @@ class RetrievedChunk:
     symbol_name: str
     chunk_type: str
     content: str
-    distance: float
+    score: float = 0.0
+    distance: float = 0.0
+
+    @property
+    def citation(self) -> str:
+        """Return a file:start-end citation string."""
+        if self.start_line == self.end_line:
+            return f"{self.file_path}:{self.start_line}"
+        return f"{self.file_path}:{self.start_line}-{self.end_line}"
 
 
-class CodeVectorStore:
-    """Persistent ChromaDB vector store for repository code chunks."""
+RetrievedChunk = SearchResult
+
+
+class VectorStore:
+    """ChromaDB vector store (persistent on disk or ephemeral in memory) for code chunks."""
 
     DEFAULT_COLLECTION_NAME: str = "code_chunks"
 
     def __init__(
         self,
-        persist_dir: Path,
+        persist_dir: Path | str | None,
         llm_client: BaseLLMClient,
         collection_name: str = DEFAULT_COLLECTION_NAME,
     ) -> None:
-        self.persist_dir = Path(persist_dir).expanduser().resolve()
-        self.persist_dir.mkdir(parents=True, exist_ok=True)
         self.llm_client = llm_client
         self.collection_name = collection_name
 
-        self._client = chromadb.PersistentClient(path=str(self.persist_dir))
+        if persist_dir is None:
+            self.persist_dir: Path | None = None
+            self._client = chromadb.EphemeralClient()
+        else:
+            resolved_dir = Path(persist_dir).expanduser().resolve()
+            resolved_dir.mkdir(parents=True, exist_ok=True)
+            self.persist_dir = resolved_dir
+            self._client = chromadb.PersistentClient(path=str(self.persist_dir))
+
         self._collection = self._get_or_create_collection()
 
     def _get_or_create_collection(self):
@@ -122,7 +139,7 @@ class CodeVectorStore:
 
         return len(chunks)
 
-    def query(self, query_text: str, top_k: int = 6) -> list[RetrievedChunk]:
+    def query(self, query_text: str, top_k: int = 6) -> list[SearchResult]:
         """Retrieve the top-K code chunks most similar to query_text."""
         if not query_text.strip() or self.count() == 0:
             return []
@@ -152,14 +169,15 @@ class CodeVectorStore:
         metas_list = results.get("metadatas") or [[]]
         dists_list = results.get("distances") or [[]]
 
-        retrieved: list[RetrievedChunk] = []
+        retrieved: list[SearchResult] = []
         for idx, chunk_id in enumerate(ids_list[0]):
             meta = metas_list[0][idx] if idx < len(metas_list[0]) else {}
             doc = docs_list[0][idx] if idx < len(docs_list[0]) else ""
             dist = float(dists_list[0][idx]) if idx < len(dists_list[0]) else 0.0
+            similarity = max(0.0, 1.0 - dist)
 
             retrieved.append(
-                RetrievedChunk(
+                SearchResult(
                     chunk_id=str(chunk_id),
                     file_path=str(meta.get("file_path", "")),
                     start_line=int(meta.get("start_line", 0)),
@@ -167,8 +185,12 @@ class CodeVectorStore:
                     symbol_name=str(meta.get("symbol_name", "")),
                     chunk_type=str(meta.get("chunk_type", "")),
                     content=str(doc),
+                    score=similarity,
                     distance=dist,
                 )
             )
 
         return retrieved
+
+
+CodeVectorStore = VectorStore
