@@ -5,12 +5,29 @@ from __future__ import annotations
 import ast
 import hashlib
 import logging
+import os
 from pathlib import Path
 
 import pathspec
 from pydantic import BaseModel
 
 logger = logging.getLogger(__name__)
+
+IGNORED_DIR_NAMES: frozenset[str] = frozenset(
+    {
+        ".git",
+        ".venv",
+        "venv",
+        ".streamlit",
+        "__pycache__",
+        ".pytest_cache",
+        ".mypy_cache",
+        "node_modules",
+        "dist",
+        "build",
+        ".ai_assistant_db",
+    }
+)
 
 DEFAULT_IGNORE_PATTERNS: tuple[str, ...] = (
     ".git/",
@@ -128,41 +145,66 @@ class RepositoryParser:
         raw = f"{rel_path}:{symbol}:{start_line}:{end_line}"
         return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
 
+    def _safe_relative_posix(self, file_path: Path) -> str | None:
+        """Return workspace-relative POSIX path, or None if symlink or outside workspace."""
+        if file_path.is_symlink():
+            return None
+        try:
+            resolved = file_path.resolve()
+            return resolved.relative_to(self.workspace_root).as_posix()
+        except (OSError, ValueError):
+            return None
+
     def iter_source_files(self) -> list[Path]:
         """Collect all eligible source files inside the workspace root."""
         files: list[Path] = []
         if not self.workspace_root.exists():
             return files
 
-        for path in sorted(self.workspace_root.rglob("*")):
-            if path.is_symlink() or not path.is_file():
-                continue
+        for dirpath, dirnames, filenames in os.walk(self.workspace_root, followlinks=False):
+            current_dir = Path(dirpath)
 
-            try:
-                resolved = path.resolve()
-                rel_posix = resolved.relative_to(self.workspace_root).as_posix()
-            except (OSError, ValueError):
-                continue
+            # Prune ignored and symlinked directories in-place so os.walk never enters them.
+            pruned_dirs: list[str] = []
+            for dname in sorted(dirnames):
+                if dname in IGNORED_DIR_NAMES:
+                    continue
+                candidate_dir = current_dir / dname
+                if candidate_dir.is_symlink():
+                    continue
+                rel_dir = self._safe_relative_posix(candidate_dir)
+                if rel_dir is None or self._ignore_spec.match_file(f"{rel_dir}/"):
+                    continue
+                pruned_dirs.append(dname)
+            dirnames[:] = pruned_dirs
 
-            if self._ignore_spec.match_file(rel_posix):
-                continue
+            for fname in sorted(filenames):
+                if fname == "secrets.toml":
+                    continue
+                path = current_dir / fname
+                rel_posix = self._safe_relative_posix(path)
+                if rel_posix is None or not path.is_file():
+                    continue
 
-            if path.suffix.lower() not in SUPPORTED_TEXT_EXTENSIONS:
-                continue
+                if self._ignore_spec.match_file(rel_posix):
+                    continue
 
-            try:
-                size = path.stat().st_size
-            except OSError:
-                continue
+                if path.suffix.lower() not in SUPPORTED_TEXT_EXTENSIONS:
+                    continue
 
-            if size == 0 or size > self.max_file_size_bytes:
-                logger.debug("Skipping %s (size=%d bytes)", rel_posix, size)
-                continue
+                try:
+                    size = path.stat().st_size
+                except OSError:
+                    continue
 
-            if self._is_binary(path):
-                continue
+                if size == 0 or size > self.max_file_size_bytes:
+                    logger.debug("Skipping %s (size=%d bytes)", rel_posix, size)
+                    continue
 
-            files.append(path)
+                if self._is_binary(path):
+                    continue
+
+                files.append(path)
 
         return files
 
@@ -175,13 +217,9 @@ class RepositoryParser:
 
     def parse_file(self, file_path: Path) -> list[CodeChunk]:
         """Parse a single file using Python AST or line-window fallback."""
-        if file_path.is_symlink():
-            return []
-
-        try:
-            rel_path = file_path.resolve().relative_to(self.workspace_root).as_posix()
-        except (OSError, ValueError):
-            logger.debug("Skipping file outside workspace root: %s", file_path)
+        rel_path = self._safe_relative_posix(file_path)
+        if rel_path is None:
+            logger.debug("Skipping symlink or out-of-workspace file: %s", file_path)
             return []
 
         try:
